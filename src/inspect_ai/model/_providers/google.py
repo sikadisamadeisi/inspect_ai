@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import contextlib
 import functools
 import hashlib
 import json
@@ -189,7 +190,7 @@ from .util import (
     normalize_stream_arg,
     resolve_google_credentials,
 )
-from .util.hooks import HttpHooks, HttpxHooks
+from .util.hooks import AiohttpHooks, HttpHooks, HttpxHooks
 
 logger = getLogger(__name__)
 
@@ -208,6 +209,9 @@ def _is_truthy(value: Any) -> bool:
 
 SAFETY_SETTINGS = "safety_settings"
 DEFAULT_GOOGLE_HTTP_TIMEOUT = 60 * 60
+# Match google-genai's READ_BUFFER_SIZE (4 MiB) so large streamed SSE chunks
+# (e.g. inline base64 images) do not exceed aiohttp's readline buffer.
+_GOOGLE_AIOHTTP_READ_BUFSIZE = 4 * 1024 * 1024
 
 
 # Key under ContentReasoning.internal that links a redacted reasoning block
@@ -840,23 +844,35 @@ class GoogleGenAIAPI(ModelAPI):
         tool_choice: ToolChoice,
         config: GenerateConfig,
     ) -> ModelOutput | tuple[ModelOutput | Exception, ModelCall]:
+        from inspect_ai._util._async import current_async_backend
+
         await self._ensure_oauth_token()
 
-        # http options
+        # resolve batcher as required (uses its own long-lived client/session)
+        self._resolve_batcher(config, self._http_options(config))
+
+        # http options for this call's client
         http_options = self._http_options(config)
 
-        # resolve batcher as required
-        self._resolve_batcher(config, http_options)
-
-        # create client and manage its lifetime to this call
-        client = self.model_client(http_options)
-        async with client.aio:
-            # create hooks and allocate request
-            async_httpx_client = client._api_client._async_httpx_client  # noqa: SLF001  # dec-17-2026 baseline
-            if async_httpx_client is not None:
-                http_hooks: HttpHooks = HttpxHooks(async_httpx_client, api=self)
+        # create client + transport hooks and manage their lifetime to this call
+        async with contextlib.AsyncExitStack() as stack:
+            if current_async_backend() == "trio":
+                httpx_client = await stack.enter_async_context(default_async_client())
+                http_options.httpx_async_client = httpx_client
+                http_hooks: HttpHooks = HttpxHooks(httpx_client, api=self)
             else:
-                http_hooks = HttpHooks(api=self)
+                aiohttp_session = await stack.enter_async_context(
+                    aiohttp.ClientSession(
+                        connector=aiohttp.TCPConnector(limit=0),
+                        trust_env=True,
+                        read_bufsize=_GOOGLE_AIOHTTP_READ_BUFSIZE,
+                    )
+                )
+                http_options.aiohttp_client = aiohttp_session
+                http_hooks = AiohttpHooks(aiohttp_session, api=self)
+
+            client = self.model_client(http_options)
+            await stack.enter_async_context(client.aio)
             with http_hooks.request() as request_id:
                 # Create google-genai types.
                 gemini_contents = await as_chat_messages(

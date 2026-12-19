@@ -3294,28 +3294,64 @@ async def test_continuation_request_time_and_retries(
         hooks_module, "report_http_retry", lambda **kwargs: reported.append(kwargs)
     )
     calls = _capture_model_calls(monkeypatch)
-    http_client = SimpleNamespace(event_hooks={"request": [], "response": []})
     requests = iter(_timed_requests(case))
+    mock_client = _create_mock_google_client(AsyncMock())
+    client_patch = MagicMock(return_value=mock_client)
 
     async def send(config: GenerateContentConfig) -> GenerateContentResponse:
+        from multidict import CIMultiDict
+        from yarl import URL
+
         attempts, response = next(requests)
         assert config.http_options and config.http_options.headers
         headers = dict(config.http_options.headers)
-        request = SimpleNamespace(method="POST", url="u", headers=headers)
+        http_options = _client_http_options(client_patch)
+        request = SimpleNamespace(
+            method="POST", url="u", headers=headers, extensions={}
+        )
         for seconds_to_response, status, backoff in attempts:
-            for hook in http_client.event_hooks["request"]:
-                await hook(request)
-            clock[0] += seconds_to_response
-            for hook in http_client.event_hooks["response"]:
-                await hook(
-                    SimpleNamespace(
-                        request=request,
-                        status_code=status,
-                        http_version="HTTP/1.1",
-                        reason_phrase="",
-                        headers={},
-                    )
+            if http_options.aiohttp_client is not None:
+                session = http_options.aiohttp_client
+                [trace_config] = session.trace_configs
+                ctx = SimpleNamespace()
+                await trace_config.on_request_start.send(
+                    session,
+                    ctx,
+                    aiohttp.TraceRequestStartParams(
+                        "POST", URL("https://example.com"), CIMultiDict(headers)
+                    ),
                 )
+                clock[0] += seconds_to_response
+                aiohttp_resp: Any = SimpleNamespace(
+                    status=status,
+                    version=aiohttp.HttpVersion11,
+                    headers={},
+                )
+                await trace_config.on_request_end.send(
+                    session,
+                    ctx,
+                    aiohttp.TraceRequestEndParams(
+                        "POST",
+                        URL("https://example.com"),
+                        CIMultiDict(headers),
+                        aiohttp_resp,
+                    ),
+                )
+            else:
+                http_client = http_options.httpx_async_client
+                assert http_client is not None
+                for hook in http_client.event_hooks["request"]:
+                    await hook(request)
+                clock[0] += seconds_to_response
+                for hook in http_client.event_hooks["response"]:
+                    await hook(
+                        SimpleNamespace(
+                            request=request,
+                            status_code=status,
+                            http_version="HTTP/1.1",
+                            headers={},
+                        )
+                    )
             clock[0] += backoff
         return response
 
@@ -3325,10 +3361,21 @@ async def test_continuation_request_time_and_retries(
     async def streamed(**kwargs: Any) -> Any:
         return _leg_chunks([await send(kwargs["config"])])
 
-    mock_client = _create_mock_google_client(AsyncMock(side_effect=plain))
+    mock_client.aio.models.generate_content = AsyncMock(side_effect=plain)
     mock_client.aio.models.generate_content_stream = AsyncMock(side_effect=streamed)
-    mock_client._api_client._async_httpx_client = http_client
-    await _generate_with_client(mock_client, model_args=dict(streaming=streaming))
+    with patch("inspect_ai.model._providers.google.Client", client_patch):
+        api = GoogleGenAIAPI(
+            model_name="gemini-2.5-pro",
+            base_url=None,
+            api_key="test-key",
+            streaming=streaming,
+        )
+        await api.generate(
+            input=[ChatMessageUser(content="Think hard")],
+            tools=[],
+            tool_choice="auto",
+            config=GenerateConfig(),
+        )
 
     [model_call] = calls
     assert model_call.time == seconds
@@ -5255,3 +5302,491 @@ async def test_calls_sharing_an_id_replay_in_order_without_signatures(
     ]
     paths = ["old.txt", "new.txt"] if kept == "both" else ["new.txt"]
     assert calls == [({"path": path}, None) for path in paths]
+
+
+class _GoogleLoopbackReply(NamedTuple):
+    status: int
+    served_by: str
+    request_id: str | None = None
+    body_kind: str = "whole"
+    location: str | None = None
+
+
+@pytest.fixture
+def google_loopback_server(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Any:
+    """A threaded local HTTP server speaking the Gemini REST wire format.
+
+    Runs in its own OS thread so the real `google-genai` SDK can talk to it
+    under both `asyncio` (`aiohttp`) and `--runtrio` (`httpx`).
+    """
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
+    monkeypatch.delenv("GOOGLE_GENAI_API_VERSION", raising=False)
+
+    script: list[_GoogleLoopbackReply] = []
+    received: list[tuple[str, dict[str, str]]] = []
+    release = threading.Event()
+
+    reply_payload = {
+        "candidates": [
+            {
+                "content": {"role": "model", "parts": [{"text": "ok"}]},
+                "finishReason": "STOP",
+                "index": 0,
+            }
+        ],
+        "usageMetadata": {
+            "promptTokenCount": 3,
+            "candidatesTokenCount": 1,
+            "totalTokenCount": 4,
+        },
+    }
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            received.append(
+                (self.path, {k.lower(): v for k, v in self.headers.items()})
+            )
+            step = script.pop(0)
+            if step.body_kind == "drop":
+                self.close_connection = True
+                return
+            if 300 <= step.status < 400:
+                body = b""
+                content_type = "text/plain"
+            elif step.status != 200:
+                content_type = "application/json"
+                body = json.dumps(
+                    {
+                        "error": {
+                            "code": step.status,
+                            "message": "upstream failure",
+                            "status": "INTERNAL"
+                            if step.status >= 500
+                            else "INVALID_ARGUMENT",
+                        }
+                    }
+                ).encode()
+            elif ":streamGenerateContent" in self.path:
+                content_type = "text/event-stream"
+                body = f"data: {json.dumps(reply_payload)}\r\n\r\n".encode()
+            else:
+                content_type = "application/json"
+                body = json.dumps(reply_payload).encode()
+
+            unfinished = step.body_kind != "whole"
+            self.send_response(step.status)
+            self.send_header("Content-Type", content_type)
+            self.send_header(
+                "Content-Length", str(len(body) + (100 if unfinished else 0))
+            )
+            self.send_header("X-Served-By", step.served_by)
+            if step.request_id is not None:
+                self.send_header("X-Request-Id", step.request_id)
+            if step.location is not None:
+                self.send_header("Location", step.location)
+            self.send_header("Retry-After", "0")
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+                self.wfile.flush()
+            if step.body_kind == "stalled":
+                release.wait(10)
+            if unfinished:
+                self.close_connection = True
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}", script, received
+    finally:
+        release.set()
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["non-streamed", "streamed"])
+@pytest.mark.parametrize("status", [200, 400])
+async def test_google_real_client_http_hooks_record_headers_request_ids_and_http_log(
+    google_loopback_server: tuple[
+        str, list[_GoogleLoopbackReply], list[tuple[str, dict[str, str]]]
+    ],
+    streaming: bool,
+    status: int,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """On both asyncio (aiohttp) and Trio (httpx), Google's HTTP hooks record response headers, request ids, and HTTP log lines."""
+    import inspect_ai.model._model as model_module
+    from inspect_ai._util.constants import HTTP
+    from inspect_ai.log._transcript import Transcript, init_transcript
+    from inspect_ai.model import ModelRequestId, get_model
+    from inspect_ai.model._model import ModelGenerateError
+    from inspect_ai.model._response_headers import (
+        ResponseHeaders,
+        track_response_headers,
+    )
+
+    base_url, script, received = google_loopback_server
+    script.append(
+        _GoogleLoopbackReply(status=status, served_by="gateway-1", request_id="req_123")
+    )
+
+    kept: list[ResponseHeaders] = []
+
+    def tracking(headers: ResponseHeaders) -> Any:
+        kept.append(headers)
+        return track_response_headers(headers)
+
+    monkeypatch.setattr(model_module, "track_response_headers", tracking)
+
+    transcript = Transcript()
+    init_transcript(transcript)
+    model = get_model(
+        "google/gemini-2.5-flash",
+        base_url=base_url,
+        api_key="test-key",
+        memoize=False,
+        streaming=streaming,
+    )
+
+    with caplog.at_level(HTTP, logger="inspect_ai.model._providers.util.hooks"):
+        if status == 200:
+            output = await model.generate(
+                "hello", config=GenerateConfig(max_retries=0, timeout=10)
+            )
+            assert output.completion == "ok"
+        else:
+            with pytest.raises(ModelGenerateError):
+                await model.generate(
+                    "hello", config=GenerateConfig(max_retries=0, timeout=10)
+                )
+
+    assert len(received) == 1
+    path, req_headers = received[0]
+    assert req_headers.get("x-irid")
+    assert [(h.latest or {}).get("x-served-by") for h in kept] == ["gateway-1"]
+    [event] = [e for e in transcript.events if isinstance(e, ModelEvent)]
+    assert event.request_ids == [
+        ModelRequestId(id="req_123", header="x-request-id", status=status)
+    ]
+    expected_status = "200 OK" if status == 200 else "400 Bad Request"
+    assert f"POST {base_url}{path}" in caplog.text
+    assert f'"HTTP/1.1 {expected_status}" ' in caplog.text
+
+
+async def test_google_real_client_each_attempt_keeps_its_own_headers_and_request_ids(
+    google_loopback_server: tuple[
+        str, list[_GoogleLoopbackReply], list[tuple[str, dict[str, str]]]
+    ],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import inspect_ai.model._model as model_module
+    from inspect_ai.log._transcript import Transcript, init_transcript
+    from inspect_ai.model import ModelRequestId, get_model
+    from inspect_ai.model._response_headers import (
+        ResponseHeaders,
+        track_response_headers,
+    )
+
+    base_url, script, _ = google_loopback_server
+    script.extend(
+        [
+            _GoogleLoopbackReply(status=503, served_by="first", request_id="req_first"),
+            _GoogleLoopbackReply(
+                status=200, served_by="second", request_id="req_second"
+            ),
+        ]
+    )
+
+    kept: list[ResponseHeaders] = []
+
+    def tracking(headers: ResponseHeaders) -> Any:
+        kept.append(headers)
+        return track_response_headers(headers)
+
+    monkeypatch.setattr(model_module, "track_response_headers", tracking)
+
+    transcript = Transcript()
+    init_transcript(transcript)
+    model = get_model(
+        "google/gemini-2.5-flash",
+        base_url=base_url,
+        api_key="test-key",
+        memoize=False,
+        streaming=False,
+    )
+
+    output = await model.generate(
+        "hello", config=GenerateConfig(max_retries=1, timeout=10)
+    )
+
+    assert output.completion == "ok"
+    assert [(h.latest or {}).get("x-served-by") for h in kept] == ["first", "second"]
+    events = [e for e in transcript.events if isinstance(e, ModelEvent)]
+    assert [e.request_ids for e in events] == [
+        [ModelRequestId(id="req_first", header="x-request-id", status=503)],
+        [ModelRequestId(id="req_second", header="x-request-id", status=200)],
+    ]
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["non-streamed", "streamed"])
+@pytest.mark.parametrize("status", [200, 503])
+async def test_google_real_client_records_headers_when_response_body_is_cut_short(
+    google_loopback_server: tuple[
+        str, list[_GoogleLoopbackReply], list[tuple[str, dict[str, str]]]
+    ],
+    streaming: bool,
+    status: int,
+) -> None:
+    """Headers and request ids are recorded as soon as headers arrive, even if reading the body fails."""
+    from inspect_ai.log._samples import track_active_model_event
+    from inspect_ai.model import ModelRequestId
+    from inspect_ai.model._response_headers import (
+        ResponseHeaders,
+        track_response_headers,
+    )
+
+    base_url, script, _ = google_loopback_server
+    script.append(
+        _GoogleLoopbackReply(
+            status=status,
+            served_by="gateway-cut",
+            request_id="req_cut",
+            body_kind="cut",
+        )
+    )
+
+    headers = ResponseHeaders()
+    event = ModelEvent(
+        model="google/gemini-2.5-flash",
+        input=[],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(),
+        output=ModelOutput(model="gemini-2.5-flash", choices=[]),
+    )
+    api = GoogleGenAIAPI(
+        model_name="gemini-2.5-flash",
+        base_url=base_url,
+        api_key="test-key",
+        streaming=streaming,
+    )
+
+    with (
+        track_response_headers(headers),
+        track_active_model_event(event),
+        pytest.raises(Exception),
+    ):
+        await api.generate(
+            input=[ChatMessageUser(content="hello")],
+            tools=[],
+            tool_choice="auto",
+            config=GenerateConfig(timeout=10),
+        )
+
+    assert headers.latest is not None
+    assert headers.latest["x-served-by"] == "gateway-cut"
+    assert event.request_ids == [
+        ModelRequestId(id="req_cut", header="x-request-id", status=status)
+    ]
+
+
+async def test_google_real_client_redirect_records_headers(
+    google_loopback_server: tuple[
+        str, list[_GoogleLoopbackReply], list[tuple[str, dict[str, str]]]
+    ],
+) -> None:
+    """Following a redirect updates response headers to the final hop, and keeps the redirect's headers if the target fails."""
+    from inspect_ai.model._response_headers import (
+        ResponseHeaders,
+        track_response_headers,
+    )
+
+    base_url, script, _ = google_loopback_server
+    script.extend(
+        [
+            _GoogleLoopbackReply(
+                status=307,
+                served_by="redirector",
+                location=f"{base_url}/v1beta/models/gemini-2.5-flash:generateContent",
+            ),
+            _GoogleLoopbackReply(status=200, served_by="backend"),
+        ]
+    )
+
+    headers = ResponseHeaders()
+    api = GoogleGenAIAPI(
+        model_name="gemini-2.5-flash",
+        base_url=base_url,
+        api_key="test-key",
+        streaming=False,
+    )
+    with track_response_headers(headers):
+        result = await api.generate(
+            input=[ChatMessageUser(content="hello")],
+            tools=[],
+            tool_choice="auto",
+            config=GenerateConfig(timeout=10),
+        )
+
+    output = result[0] if isinstance(result, tuple) else result
+    assert isinstance(output, ModelOutput)
+    assert output.completion == "ok"
+    assert headers.latest is not None
+    assert headers.latest["x-served-by"] == "backend"
+
+    # A redirect whose target drops before sending a response still leaves the
+    # redirect's headers recorded.
+    script.extend(
+        [
+            _GoogleLoopbackReply(
+                status=307,
+                served_by="redirector-only",
+                location=f"{base_url}/v1beta/models/gemini-2.5-flash:generateContent",
+            ),
+            _GoogleLoopbackReply(status=200, served_by="never-sent", body_kind="drop"),
+        ]
+    )
+    failed_headers = ResponseHeaders()
+    with track_response_headers(failed_headers), pytest.raises(Exception):
+        await api.generate(
+            input=[ChatMessageUser(content="hello")],
+            tools=[],
+            tool_choice="auto",
+            config=GenerateConfig(timeout=5),
+        )
+    assert failed_headers.latest is not None
+    assert failed_headers.latest["x-served-by"] == "redirector-only"
+
+    # A 3xx without a Location header is recorded once (no duplicate request_ids).
+    from inspect_ai.log._samples import track_active_model_event
+    from inspect_ai.model import ModelRequestId
+
+    script.append(
+        _GoogleLoopbackReply(
+            status=302, served_by="no-location", request_id="req_302_once"
+        )
+    )
+    no_loc_event = ModelEvent(
+        model="google/gemini-2.5-flash",
+        input=[],
+        tools=[],
+        tool_choice="auto",
+        config=GenerateConfig(),
+        output=ModelOutput(model="gemini-2.5-flash", choices=[]),
+    )
+    with track_active_model_event(no_loc_event), pytest.raises(APIError):
+        await api.generate(
+            input=[ChatMessageUser(content="hello")],
+            tools=[],
+            tool_choice="auto",
+            config=GenerateConfig(timeout=5),
+        )
+    assert no_loc_event.request_ids == [
+        ModelRequestId(id="req_302_once", header="x-request-id", status=302)
+    ]
+
+
+async def test_google_real_client_cancelled_reading_body_keeps_headers_and_closes_session(
+    google_loopback_server: tuple[
+        str, list[_GoogleLoopbackReply], list[tuple[str, dict[str, str]]]
+    ],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from inspect_ai.model._providers.util.hooks import (
+        AiohttpHooks,
+        HttpHooks,
+        HttpxHooks,
+    )
+    from inspect_ai.model._response_headers import (
+        ResponseHeaders,
+        track_response_headers,
+    )
+
+    base_url, script, _ = google_loopback_server
+    script.append(
+        _GoogleLoopbackReply(status=200, served_by="stalled-gw", body_kind="stalled")
+    )
+
+    created_sessions: list[Any] = []
+    created_hooks: list[HttpHooks] = []
+    real_model_client = GoogleGenAIAPI.model_client
+
+    def spy_model_client(
+        self: GoogleGenAIAPI, http_options: HttpOptions | None = None
+    ) -> Client:
+        if http_options is not None:
+            if http_options.aiohttp_client is not None:
+                created_sessions.append(http_options.aiohttp_client)
+            if http_options.httpx_async_client is not None:
+                created_sessions.append(http_options.httpx_async_client)
+        return real_model_client(self, http_options)
+
+    real_aiohttp_init = AiohttpHooks.__init__
+    real_httpx_init = HttpxHooks.__init__
+
+    def spy_aiohttp_init(self: AiohttpHooks, *args: Any, **kwargs: Any) -> None:
+        real_aiohttp_init(self, *args, **kwargs)
+        created_hooks.append(self)
+
+    def spy_httpx_init(self: HttpxHooks, *args: Any, **kwargs: Any) -> None:
+        real_httpx_init(self, *args, **kwargs)
+        created_hooks.append(self)
+
+    monkeypatch.setattr(GoogleGenAIAPI, "model_client", spy_model_client)
+    monkeypatch.setattr(AiohttpHooks, "__init__", spy_aiohttp_init)
+    monkeypatch.setattr(HttpxHooks, "__init__", spy_httpx_init)
+
+    headers = ResponseHeaders()
+    api = GoogleGenAIAPI(
+        model_name="gemini-2.5-flash",
+        base_url=base_url,
+        api_key="test-key",
+        streaming=False,
+    )
+
+    async def call() -> None:
+        await api.generate(
+            input=[ChatMessageUser(content="hello")],
+            tools=[],
+            tool_choice="auto",
+            config=GenerateConfig(timeout=10),
+        )
+
+    with track_response_headers(headers):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call)
+            with anyio.fail_after(5):
+                while headers.latest is None:
+                    await anyio.sleep(0.01)
+            tg.cancel_scope.cancel()
+
+    assert headers.latest is not None
+    assert headers.latest["x-served-by"] == "stalled-gw"
+    assert len(created_hooks) == 1
+    assert created_hooks[0]._requests == {}
+    assert len(created_sessions) == 1
+    session = created_sessions[0]
+    assert (
+        getattr(session, "closed", None) is True
+        or getattr(session, "is_closed", None) is True
+    )

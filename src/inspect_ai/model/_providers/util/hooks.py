@@ -32,6 +32,7 @@ from inspect_ai._util.redact import redact_url
 from inspect_ai._util.retry import report_http_retry
 
 if TYPE_CHECKING:
+    import aiohttp
     from aiobotocore.session import AioSession
 
     from inspect_ai.model._model import ModelAPI
@@ -426,6 +427,18 @@ class HttpxClientLike(Protocol):
     async def aclose(self) -> None: ...
 
 
+def _log_http_response(
+    method: str, url: object, http_version: str, status_code: int
+) -> None:
+    # this message can be written to the eval log's transcript
+    redacted = redact_url(str(url))
+    # the standard reason phrase: a server's own can repeat the request
+    # target. A status code outside the standard (529) has none.
+    reason = httpx.codes.get_reason_phrase(status_code)
+    status = f"{status_code} {reason}".rstrip()
+    logger.log(HTTP, f'{method} {redacted} "{http_version} {status}" ')
+
+
 class HttpxHooks(HttpHooks):
     def __init__(self, client: HttpxClientLike, api: "ModelAPI | None" = None):
         super().__init__(api)
@@ -466,17 +479,80 @@ class HttpxHooks(HttpHooks):
             route_fetch_to_sidecar(request)
 
     async def response_hook(self, response: HttpxResponseLike) -> None:
-        # this message can be written to the eval log's transcript
-        url = redact_url(str(response.request.url))
-        # the standard reason phrase: a server's own can repeat the request
-        # target. A status code outside the standard (529) has none.
-        reason = httpx.codes.get_reason_phrase(response.status_code)
-        status = f"{response.status_code} {reason}".rstrip()
-        message = f'{response.request.method} {url} "{response.http_version} {status}" '
-        logger.log(HTTP, message)
+        _log_http_response(
+            response.request.method,
+            response.request.url,
+            response.http_version,
+            response.status_code,
+        )
         # record status + Retry-After / x-ratelimit-reset-* for next retry classification
         request_id = response.request.headers.get(self.REQUEST_ID_HEADER, None)
         self.record_response(request_id, response.status_code, response.headers)
+
+
+class AiohttpHooks(HttpHooks):
+    def __init__(
+        self, session: "aiohttp.ClientSession", api: "ModelAPI | None" = None
+    ) -> None:
+        super().__init__(api)
+        import aiohttp
+
+        trace_config = aiohttp.TraceConfig()
+        trace_config.on_request_start.append(self._on_request_start)
+        trace_config.on_request_end.append(self._on_request_end)
+        # a redirect is a response too, and following it may get no response
+        trace_config.on_request_redirect.append(self._on_request_end)
+        trace_config.freeze()
+        session.trace_configs.append(trace_config)
+
+    async def _on_request_start(
+        self,
+        session: "aiohttp.ClientSession",
+        context: object,
+        params: "aiohttp.TraceRequestStartParams",
+    ) -> None:
+        request_id = params.headers.get(self.REQUEST_ID_HEADER, None)
+        if request_id:
+            if "x-inspect-context" in params.headers:
+                from inspect_ai._sentinel._sidecar._call import ensure_registration
+
+                await ensure_registration(request_id)
+            self.update_request_time(request_id)
+            report_sent(request_id)
+
+        if "x-inspect-context" in params.headers:
+            from inspect_ai._sentinel._sidecar._call import sign_context
+
+            # TraceConfig passes the URL by value without the request body, so
+            # sidecar fetch routing (`route_fetch_to_sidecar`) is not applied
+            # here; sentinel sidecars only probe httpx-backed providers today.
+            sign_context(params.headers, str(params.url))
+
+    async def _on_request_end(
+        self,
+        session: "aiohttp.ClientSession",
+        context: object,
+        params: "aiohttp.TraceRequestEndParams | aiohttp.TraceRequestRedirectParams",
+    ) -> None:
+        # A 3xx response without a Location header fires on_request_redirect and
+        # then on_request_end for the same response object.
+        if getattr(context, "_last_response", None) is params.response:
+            return
+        setattr(context, "_last_response", params.response)
+
+        version = params.response.version
+        http_version = (
+            f"HTTP/{version.major}.{version.minor}"
+            if version is not None
+            else "HTTP/1.1"
+        )
+        _log_http_response(
+            params.method, params.url, http_version, params.response.status
+        )
+        request_id = params.headers.get(self.REQUEST_ID_HEADER, None)
+        self.record_response(
+            request_id, params.response.status, params.response.headers
+        )
 
 
 def header_recording_config(**options: Any) -> Any:

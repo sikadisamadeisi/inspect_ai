@@ -6,7 +6,7 @@ from typing import Any, Literal, cast
 import httpx2
 import pytest
 from pydantic import BaseModel
-from test_helpers.utils import written_text
+from test_helpers.utils import skip_if_trio, written_text
 
 from inspect_ai import Task, eval, eval_set
 from inspect_ai._util.constants import HTTP
@@ -28,7 +28,7 @@ from inspect_ai.model._model_config import (
     model_config_to_model,
     model_to_model_config,
 )
-from inspect_ai.model._providers.util.hooks import HttpxHooks
+from inspect_ai.model._providers.util.hooks import AiohttpHooks, HttpxHooks
 from inspect_ai.scorer import Score, Scorer, Target, accuracy, scorer
 from inspect_ai.solver import Generate, Solver, SolverSpec, TaskState, generate, solver
 from inspect_ai.tool._tool_info import REDACTED
@@ -476,6 +476,63 @@ async def test_http_log_message_for_a_status_code_with_no_standard_reason_phrase
     with caplog.at_level(HTTP, logger="inspect_ai.model._providers.util.hooks"):
         await client.get("https://example.test/v1/models")
     assert 'GET https://example.test/v1/models "HTTP/1.1 529" ' in caplog.text
+
+
+@skip_if_trio
+async def test_aiohttp_log_message_redacts_url_credentials_and_omits_server_reason(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from types import SimpleNamespace
+
+    import aiohttp
+    from multidict import CIMultiDict
+    from yarl import URL
+
+    async with aiohttp.ClientSession() as session:
+        AiohttpHooks(session)
+        [trace_config] = session.trace_configs
+        response: Any = SimpleNamespace(
+            status=404,
+            reason="No route for /v1beta/models?api-key=SECRET",
+            version=aiohttp.HttpVersion11,
+            headers={},
+        )
+        non_standard: Any = SimpleNamespace(
+            status=529,
+            reason="Custom Overloaded SECRET",
+            version=aiohttp.HttpVersion11,
+            headers={},
+        )
+        with caplog.at_level(HTTP, logger="inspect_ai.model._providers.util.hooks"):
+            await trace_config.on_request_end.send(
+                session,
+                SimpleNamespace(),
+                aiohttp.TraceRequestEndParams(
+                    "POST",
+                    URL(
+                        "https://user:SECRET@example.test/v1beta/models?alt=sse&api-key=SECRET"
+                    ),
+                    CIMultiDict(),
+                    response,
+                ),
+            )
+            await trace_config.on_request_end.send(
+                session,
+                SimpleNamespace(),
+                aiohttp.TraceRequestEndParams(
+                    "POST",
+                    URL("https://example.test/v1beta/models"),
+                    CIMultiDict(),
+                    non_standard,
+                ),
+            )
+
+    assert (
+        'POST https://<redacted>@example.test/v1beta/models?alt=sse&api-key=<redacted> "HTTP/1.1 404 Not Found" '
+        in caplog.text
+    )
+    assert 'POST https://example.test/v1beta/models "HTTP/1.1 529" ' in caplog.text
+    assert "SECRET" not in caplog.text
 
 
 def test_dataset_location_credentials_are_redacted(tmp_path: Path) -> None:

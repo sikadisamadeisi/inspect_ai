@@ -793,7 +793,7 @@
       "count": 2
     },
     "noqa:SLF001": {
-      "count": 5
+      "count": 4
     },
     "type: ignore[arg-type]": {
       "count": 4,
